@@ -289,16 +289,7 @@
           <span class="text-[11px] font-black text-center leading-tight">${name}</span>
         </div>`;
       },
-      logoPlaceholders() {
-        return `<div class="flex flex-wrap items-center justify-center gap-4">
-          <div class="px-4 py-2 rounded-xl border-2 border-dashed border-sky-300 bg-white/80 text-[11px] font-bold text-sky-800">
-            مساحة شعار وزارة التعليم (الأصلي المفرغ)
-          </div>
-          <div class="px-4 py-2 rounded-xl border-2 border-dashed border-green-300 bg-white/80 text-[11px] font-bold text-green-800">
-            مساحة شعار مدارس ابن رشد العالمية (الأصلي المفرغ)
-          </div>
-        </div>`;
-      }
+      logoPlaceholders() { return ''; }
     };
 
     // =========================================================================
@@ -458,12 +449,122 @@
     // 4. Persistent State & Demo Data Separation
     // =========================================================================
     const STORE_KEY = 'steam_world_ibn_rushd_v1';
+    const FB_DB_URL = 'https://sanad-a0582-default-rtdb.europe-west1.firebasedatabase.app/steam_world';
+    let dbStatus = 'local'; // 'synced' | 'syncing' | 'local' | 'error'
+    let teacherFilterSection = 'ALL';
+    let teacherSearchQuery = '';
+    let fbSyncTimer = null;
+
+    function safeStudentId(name, grade, section) {
+      const clean = String(name || '').trim().toLowerCase().replace(/\s+/g, '_');
+      let hash = 0;
+      const key = `${clean}_${grade}_${section}`;
+      for (let i = 0; i < key.length; i++) {
+        hash = ((hash << 5) - hash) + key.charCodeAt(i);
+        hash |= 0;
+      }
+      return 'stu_' + Math.abs(hash).toString(36) + '_' + key.length;
+    }
+
+    async function pushStudentToCloud(student) {
+      if (!student || !student.name || student.classMode) return;
+      dbStatus = 'syncing';
+      try {
+        const payload = {
+          id: student.id,
+          name: student.name,
+          grade: student.grade,
+          section: student.section,
+          avatar: student.avatar,
+          mode: student.mode,
+          score: student.score || 0,
+          attempts: student.attempts || 0,
+          preScore: student.preScore ?? null,
+          postScore: student.postScore ?? null,
+          badges: student.badges || [],
+          completedChallenges: student.completedChallenges || {},
+          sciNotes: student.sciNotes || '',
+          innovation: {
+            problem: student.innovation?.problem || '',
+            title: student.innovation?.title || '',
+            notes: student.innovation?.notes || '',
+            stageDone: student.innovation?.stageDone || Array(9).fill(false),
+            teacherScore: student.innovation?.teacherScore || 0,
+            graded: !!student.innovation?.graded
+          },
+          updatedAt: new Date().toISOString()
+        };
+        const res = await fetch(`${FB_DB_URL}/students/${encodeURIComponent(student.id)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        dbStatus = 'synced';
+      } catch (err) {
+        console.warn('Cloud sync fallback to localStorage:', err);
+        dbStatus = 'error';
+      }
+      const badge = document.getElementById('db-status-badge');
+      if (badge) badge.outerHTML = renderDbStatusBadge();
+    }
+
+    function queueCloudSync(student) {
+      clearTimeout(fbSyncTimer);
+      fbSyncTimer = setTimeout(() => pushStudentToCloud(student), 600);
+    }
+
+    async function fetchAllStudentsFromCloud(showMsg = false) {
+      dbStatus = 'syncing';
+      const badge = document.getElementById('db-status-badge');
+      if (badge) badge.outerHTML = renderDbStatusBadge();
+      try {
+        const res = await fetch(`${FB_DB_URL}/students.json`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        if (data && typeof data === 'object') {
+          const cloudList = Object.values(data).filter(x => x && x.name);
+          const mergedMap = new Map();
+          store.students.forEach(st => mergedMap.set(st.id, st));
+          cloudList.forEach(cl => {
+            const existing = mergedMap.get(cl.id);
+            const cloudTime = new Date(cl.updatedAt || 0).getTime();
+            const localTime = new Date(existing?.updatedAt || 0).getTime();
+            if (!existing || cloudTime >= localTime || (cl.score || 0) > (existing.score || 0)) {
+              mergedMap.set(cl.id, { ...emptyProfile(), ...existing, ...cl });
+            }
+          });
+          store.students = Array.from(mergedMap.values());
+          try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch {}
+        }
+        dbStatus = 'synced';
+        if (showMsg) toast(`تمت المزامنة! إجمالي الطلاب المحفوظين: ${store.students.length}`);
+      } catch (err) {
+        console.warn('Cloud fetch failed:', err);
+        dbStatus = 'error';
+        if (showMsg) toast('تعذر الاتصال بقاعدة البيانات السحابية حاليًا — يتم عرض البيانات المحلية.');
+      }
+      if (store.view === 'teacher' && store.teacherAuthed) render();
+    }
+
+    async function deleteStudentFromCloud(id) {
+      try {
+        await fetch(`${FB_DB_URL}/students/${encodeURIComponent(id)}.json`, { method: 'DELETE' });
+      } catch {}
+    }
+
+    function renderDbStatusBadge() {
+      if (dbStatus === 'synced') return '<span id="db-status-badge" class="px-3 py-1 rounded-full bg-green-100 border border-green-300 text-green-800 text-[11px] font-black">قاعدة البيانات: متصلة ✓</span>';
+      if (dbStatus === 'syncing') return '<span id="db-status-badge" class="px-3 py-1 rounded-full bg-sky-100 border border-sky-300 text-sky-800 text-[11px] font-black">جاري المزامنة...</span>';
+      if (dbStatus === 'error') return '<span id="db-status-badge" class="px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-800 text-[11px] font-black">حفظ محلي (تحقق من صلاحيات قاعدة البيانات)</span>';
+      return '<span id="db-status-badge" class="px-3 py-1 rounded-full bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-black">حفظ محلي</span>';
+    }
     const DEFAULT_TEACHER_PIN = '1234';
 
     const DEMO_RECORDS = [
-      { id: 'demo1', name: 'نورة العتيبي (تجريبي)', grade: 'الخامس', section: 'أ', score: 920, pre: 50, post: 90, attempts: 11, completedCount: 8, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل', 'المصمم المبدع'] },
-      { id: 'demo2', name: 'سعد القحطاني (تجريبي)', grade: 'الرابع', section: 'ب', score: 740, pre: 40, post: 80, attempts: 9, completedCount: 6, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل'] },
-      { id: 'demo3', name: 'ريم الحربي (تجريبي)', grade: 'السادس', section: 'أ', score: 1140, pre: 60, post: 100, attempts: 13, completedCount: 10, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل', 'المصمم المبدع', 'عبقري الرياضيات'] }
+      { id: 'demo1', name: 'نورة العتيبي (تجريبي)', grade: 'الخامس', section: 'A', score: 920, pre: 50, post: 90, attempts: 11, completedCount: 8, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل', 'المصمم المبدع'] },
+      { id: 'demo2', name: 'سعد القحطاني (تجريبي)', grade: 'الرابع', section: 'B', score: 740, pre: 40, post: 80, attempts: 9, completedCount: 6, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل'] },
+      { id: 'demo3', name: 'ريم الحربي (تجريبي)', grade: 'السادس', section: 'A', score: 1140, pre: 60, post: 100, attempts: 13, completedCount: 10, isDemo: true, badges: ['المحقق العلمي', 'المبرمج الذكي', 'مهندس المستقبل', 'المصمم المبدع', 'عبقري الرياضيات'] }
     ];
 
     function emptyProfile() {
@@ -471,7 +572,7 @@
         id: 'stu_' + Date.now(),
         name: '',
         grade: 'الخامس',
-        section: 'أ',
+        section: 'A',
         avatar: 'girl',
         mode: 'فردي',
         classMode: false,
@@ -523,12 +624,14 @@
     let store = loadStore();
     function saveStore() {
       try {
-        // Sync active real student inside store.students
+        // Sync active real student inside store.students + Cloud DB
         if (store.currentStudent && store.currentStudent.name && !store.currentStudent.classMode) {
+          store.currentStudent.updatedAt = new Date().toISOString();
           const idx = store.students.findIndex(s => s.id === store.currentStudent.id);
           const snap = structuredClone(store.currentStudent);
           if (idx >= 0) store.students[idx] = snap;
           else store.students.push(snap);
+          queueCloudSync(snap);
         }
         localStorage.setItem(STORE_KEY, JSON.stringify(store));
       } catch { /* ignore quota issues */ }
@@ -826,11 +929,6 @@
             </div>
           </section>
 
-          <!-- Official Logo Placeholder Frames -->
-          <section class="card-3d p-4">
-            ${SVG.logoPlaceholders()}
-          </section>
-
           <!-- Quick Overview Cards -->
           <section class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             ${[...WORLDS, { id: 'innovation', title: 'مختبر الابتكار الحر', en: 'Innovation Lab' }].map(w => `
@@ -869,7 +967,7 @@
               <div>
                 <label class="block text-xs font-extrabold text-slate-700 mb-1">الشعبة:</label>
                 <select id="login-section" class="w-full px-4 py-3 rounded-2xl border-2 border-sky-200 font-bold text-sm bg-white">
-                  ${['أ', 'ب', 'ج', 'د'].map(s => `<option ${st.section === s ? 'selected' : ''}>${s}</option>`).join('')}
+                  ${['A', 'B', 'C', 'D', 'E', 'F'].map(s => `<option ${st.section === s ? 'selected' : ''}>${s}</option>`).join('')}
                 </select>
               </div>
               <div>
@@ -1623,20 +1721,29 @@
         pre: s.preScore ?? 0, post: s.postScore ?? 0, attempts: s.attempts,
         completedCount: completedCount(s), badges: s.badges || [], isDemo: false, ref: s
       }));
-      const all = [...realList, ...DEMO_RECORDS];
+      const rawAll = [...realList, ...DEMO_RECORDS];
+      const all = rawAll.filter(s => {
+        const matchSec = teacherFilterSection === 'ALL' || s.section === teacherFilterSection;
+        const matchQ = !teacherSearchQuery.trim() || s.name.toLowerCase().includes(teacherSearchQuery.trim().toLowerCase());
+        return matchSec && matchQ;
+      });
       const avgGain = all.length ? Math.round(all.reduce((a, x) => a + (x.post - x.pre), 0) / all.length) : 0;
       return `
         <div class="fade-in space-y-5">
           <div class="card-3d p-5 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 class="text-2xl font-black text-slate-900">لوحة المعلمة مجد المسعودي</h2>
-              <p class="text-xs font-bold text-slate-600">الطلاب الفعليون: ${realList.length} • بيانات تجريبية منفصلة للعرض: ${DEMO_RECORDS.length}</p>
+              <div class="flex flex-wrap items-center gap-2 mt-1">
+                <p class="text-xs font-bold text-slate-600">الطلاب الفعليون: ${realList.length} • تجريبي: ${DEMO_RECORDS.length}</p>
+                ${renderDbStatusBadge()}
+              </div>
             </div>
             <div class="flex flex-wrap gap-2">
-              <button type="button" id="t-unlock-btn" class="btn-3d ${store.unlockAllWorlds ? 'btn-orange' : 'btn-green'} px-4 py-2 text-xs">
+              <button type="button" id="t-sync-btn" class="btn-3d btn-green px-4 py-2 text-xs">تحديث وجلب الطلاب</button>
+              <button type="button" id="t-unlock-btn" class="btn-3d ${store.unlockAllWorlds ? 'btn-orange' : 'btn-sky'} px-4 py-2 text-xs">
                 ${store.unlockAllWorlds ? 'قفل التدرج التلقائي' : 'فتح جميع العوالم'}
               </button>
-              <button type="button" id="t-export-csv" class="btn-3d btn-sky px-4 py-2 text-xs">تصدير CSV / Excel</button>
+              <button type="button" id="t-export-csv" class="btn-3d btn-gold px-4 py-2 text-xs">تصدير CSV / Excel</button>
               <button type="button" id="t-logout-btn" class="btn-3d btn-white px-4 py-2 text-xs">خروج</button>
             </div>
           </div>
@@ -1650,10 +1757,19 @@
 
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div class="lg:col-span-7 card-3d p-5 overflow-x-auto">
-              <h3 class="text-base font-black mb-3">متابعة تقدم الطلاب والطالبات</h3>
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h3 class="text-base font-black">متابعة تقدم الطلاب والطالبات</h3>
+                <div class="flex flex-wrap gap-2">
+                  <input id="t-search" type="text" value="${escapeHtml(teacherSearchQuery)}" placeholder="ابحث بالاسم..." class="px-3 py-1.5 rounded-xl border border-sky-200 text-xs font-bold w-36" />
+                  <select id="t-sec-filter" class="px-3 py-1.5 rounded-xl border border-sky-200 text-xs font-bold bg-white">
+                    <option value="ALL" ${teacherFilterSection==='ALL'?'selected':''}>كل الشعب</option>
+                    ${['A', 'B', 'C', 'D', 'E', 'F'].map(sec => `<option value="${sec}" ${teacherFilterSection===sec?'selected':''}>شعبة ${sec}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
               <table class="w-full text-xs font-bold text-right">
                 <thead class="bg-sky-50 text-sky-900">
-                  <tr><th class="p-2">الاسم</th><th class="p-2">الصف</th><th class="p-2">التحديات</th><th class="p-2">النقاط</th><th class="p-2">قبلي/بعدي</th><th class="p-2">تقييم الابتكار</th></tr>
+                  <tr><th class="p-2">الاسم</th><th class="p-2">الصف</th><th class="p-2">التحديات</th><th class="p-2">النقاط</th><th class="p-2">قبلي/بعدي</th><th class="p-2">إجراءات</th></tr>
                 </thead>
                 <tbody>
                   ${all.map(s => `
@@ -1663,7 +1779,7 @@
                       <td class="p-2">${s.completedCount}/10</td>
                       <td class="p-2 text-green-700">${s.score}</td>
                       <td class="p-2">${s.pre}% ← ${s.post}%</td>
-                      <td class="p-2">${s.isDemo ? 'عرض' : `<button type="button" data-grade-stu="${s.id}" class="px-2 py-1 rounded bg-green-600 text-white text-[10px]">رصد الدرجة</button>`}</td>
+                      <td class="p-2">${s.isDemo ? 'عرض' : `<div class="flex gap-1"><button type="button" data-grade-stu="${s.id}" class="px-2 py-1 rounded bg-green-600 text-white text-[10px]">+40 درجة</button><button type="button" data-del-stu="${s.id}" class="px-2 py-1 rounded bg-orange-100 text-orange-800 text-[10px]">حذف</button></div>`}</td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -1694,7 +1810,6 @@
           </div>
 
           <div id="print-area" class="card-3d p-8 sm:p-10 text-center max-w-3xl mx-auto border-8 border-double border-green-600 bg-white space-y-4">
-            ${SVG.logoPlaceholders()}
             <div class="text-sm font-extrabold text-sky-700 pt-2">STEAM WORLD | عالم المبتكرين</div>
             <h1 class="text-3xl sm:text-4xl font-black text-green-700">شهادة مبتكر المستقبل</h1>
             <p class="text-sm font-bold text-slate-600">تُمنح بكل فخر إلى</p>
@@ -1824,6 +1939,7 @@
       ctx.fillText(`النقاط المكتسبة: ${store.currentStudent.score} / 1200  |  الأوسمة: ${store.currentStudent.badges.length} / 5`, 600, 520);
       ctx.fillStyle = '#0284c7'; ctx.font = 'bold 26px Cairo, Arial';
       ctx.fillText(store.lang === 'en' ? 'Prepared by: Majd Al-Masoudi • Ibn Rushd International Schools' : 'إعداد وإشراف المعلمة: مجد المسعودي • مدارس ابن رشد العالمية', 600, 660);
+
       const a = document.createElement('a');
       a.download = 'steam_world_certificate.png';
       a.href = c.toDataURL('image/png');
@@ -1883,11 +1999,26 @@
       }));
       const saveLoginFields = () => {
         const n = document.getElementById('login-name');
-        if (n) store.currentStudent.name = n.value.trim();
-        const g = document.getElementById('login-grade'); if (g) store.currentStudent.grade = g.value;
-        const s = document.getElementById('login-section'); if (s) store.currentStudent.section = s.value;
-        const m = document.getElementById('login-mode'); if (m) store.currentStudent.mode = m.value;
-        store.currentStudent.classMode = false;
+        const nameVal = n ? n.value.trim() : store.currentStudent.name;
+        const g = document.getElementById('login-grade');
+        const gradeVal = g ? g.value : store.currentStudent.grade;
+        const sec = document.getElementById('login-section');
+        const sectionVal = sec ? sec.value : store.currentStudent.section;
+        const m = document.getElementById('login-mode');
+        const modeVal = m ? m.value : store.currentStudent.mode;
+
+        if (nameVal) {
+          const stableId = safeStudentId(nameVal, gradeVal, sectionVal);
+          const existing = store.students.find(x => x.id === stableId);
+          if (existing) {
+            store.currentStudent = { ...emptyProfile(), ...existing, name: nameVal, grade: gradeVal, section: sectionVal, mode: modeVal, avatar: store.currentStudent.avatar, classMode: false };
+            toast(`مرحبًا بعودتك يا ${nameVal}! تم استرجاع تقدمك السابق.`);
+          } else {
+            store.currentStudent = { ...emptyProfile(), id: stableId, name: nameVal, grade: gradeVal, section: sectionVal, mode: modeVal, avatar: store.currentStudent.avatar, classMode: false };
+          }
+          store.currentStudent.updatedAt = new Date().toISOString();
+          pushStudentToCloud(store.currentStudent);
+        }
         saveStore();
       };
       on('login-pretest-btn', 'click', () => { saveLoginFields(); startAssessment('pre'); });
@@ -2156,9 +2287,20 @@
       // Teacher Dashboard
       on('teacher-login-btn', 'click', () => {
         const inp = document.getElementById('teacher-pin-input');
-        if (inp && inp.value === store.teacherPin) { store.teacherAuthed = true; saveStore(); render(); }
+        if (inp && inp.value === store.teacherPin) { store.teacherAuthed = true; saveStore(); render(); fetchAllStudentsFromCloud(true); }
         else { AudioFX.error(); toast('رمز الدخول غير صحيح! (الافتراضي: 1234)'); }
       });
+      on('t-sync-btn', 'click', () => fetchAllStudentsFromCloud(true));
+      on('t-search', 'input', e => { teacherSearchQuery = e.target.value; render(); });
+      on('t-sec-filter', 'change', e => { teacherFilterSection = e.target.value; render(); });
+      document.querySelectorAll('[data-del-stu]').forEach(b => b.addEventListener('click', () => {
+        const id = b.dataset.delStu;
+        store.students = store.students.filter(x => x.id !== id);
+        if (store.currentStudent.id === id) store.currentStudent = emptyProfile();
+        deleteStudentFromCloud(id);
+        saveStore(); render();
+        toast('تم حذف سجل الطالب.');
+      }));
       on('t-logout-btn', 'click', () => { store.teacherAuthed = false; saveStore(); go('home'); });
       on('t-unlock-btn', 'click', () => { store.unlockAllWorlds = !store.unlockAllWorlds; saveStore(); render(); });
       on('t-export-csv', 'click', exportCSV);
@@ -2169,7 +2311,7 @@
         st.innovation.teacherScore = Math.min(200, (st.innovation.teacherScore || 0) + 40);
         st.score = Math.min(1200, Object.keys(st.completedChallenges).length * 100 + st.innovation.teacherScore);
         if (store.currentStudent.id === id) { store.currentStudent.score = st.score; store.currentStudent.innovation.teacherScore = st.innovation.teacherScore; }
-        saveStore(); toast(`تم تحديث درجة مشروع ${st.name}: ${st.innovation.teacherScore} / 200`);
+        st.updatedAt = new Date().toISOString(); pushStudentToCloud(st); saveStore(); toast(`تم تحديث درجة مشروع ${st.name}: ${st.innovation.teacherScore} / 200`);
         render();
       }));
 
